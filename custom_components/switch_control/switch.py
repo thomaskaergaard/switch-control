@@ -187,7 +187,6 @@ class PanelPlayModeManager:
         self._attempts = 0
         self._timeout_task: asyncio.Task | None = None
         self._next_round_task: asyncio.Task | None = None
-        self._last_target_unique_id: str | None = None
         self._started_at: float | None = None
         self._goal = PLAY_MODE_DEFAULT_ROUNDS
         self._round_timeout = PLAY_MODE_DEFAULT_ROUND_TIMEOUT
@@ -316,7 +315,6 @@ class PanelPlayModeManager:
         self._attempts = 0
         self._target_entity = None
         self._game_entities = list(available_entities)
-        self._last_target_unique_id = None
         self._started_at = time.monotonic()
         self._goal = int(config.get("goal", PLAY_MODE_DEFAULT_ROUNDS))
         self._round_timeout = int(config.get("round_timeout", PLAY_MODE_DEFAULT_ROUND_TIMEOUT))
@@ -369,7 +367,9 @@ class PanelPlayModeManager:
             return
 
         self._attempts += 1
-        if pressed_entity is self._target_entity:
+        if self._lights_for(pressed_entity) & self._lights_for(self._target_entity):
+            # Any switch for a lit light counts, not only the one picked:
+            # Entré has three switches for the same light.
             self._score += 1
             self._hass.bus.async_fire(
                 EVENT_PLAY_MODE_CORRECT_PRESS,
@@ -428,7 +428,6 @@ class PanelPlayModeManager:
             return
 
         self._target_entity = target
-        self._last_target_unique_id = target.unique_id
         await self._async_turn_off_all_outputs()
         await self._async_apply_outputs(True, target.output_entity_ids)
 
@@ -450,23 +449,35 @@ class PanelPlayModeManager:
                 self._async_round_timeout(target.unique_id)
             )
 
+    @staticmethod
+    def _lights_for(entity: SwitchControlEntity) -> frozenset[str]:
+        """The outputs the game lights up for a switch (covers are left alone)."""
+        return frozenset(
+            entity_id
+            for entity_id in entity.output_entity_ids
+            if entity_id.split(".")[0] != "cover"
+        )
+
     def _select_target_entity(self) -> SwitchControlEntity | None:
-        """Pick a target entity from all configured and enabled panel switches."""
-        candidates = [
-            entity
-            for entity in self._game_entities
-            if entity in self._entities and entity.has_outputs
-        ]
-        if not candidates:
+        """Pick the next light to find, then one of the switches for it.
+
+        Switches sharing the same lights count as one choice, so a light with
+        three switches is not drawn three times as often, and the previous
+        light is never drawn again straight away.
+        """
+        by_lights: dict[frozenset[str], list[SwitchControlEntity]] = {}
+        for entity in self._game_entities:
+            lights = self._lights_for(entity)
+            if entity in self._entities and lights:
+                by_lights.setdefault(lights, []).append(entity)
+        if not by_lights:
             return None
 
-        if len(candidates) > 1 and self._last_target_unique_id is not None:
-            non_repeating = [
-                entity for entity in candidates if entity.unique_id != self._last_target_unique_id
-            ]
-            if non_repeating:
-                candidates = non_repeating
-        return random.choice(candidates)
+        choices = list(by_lights)
+        if len(choices) > 1 and self._target_entity is not None:
+            previous = self._lights_for(self._target_entity)
+            choices = [lights for lights in choices if lights != previous] or choices
+        return random.choice(by_lights[random.choice(choices)])
 
     async def _async_round_timeout(self, target_unique_id: str) -> None:
         """Handle timeout for the current target round."""
